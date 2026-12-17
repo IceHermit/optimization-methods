@@ -1,0 +1,447 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Convex optimization</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <nav class="tools" id="tools" aria-label="Solvers"></nav>
+  <h1>Convex optimization</h1>
+  <p class="lede">Minimize a convex function subject to convex constraints with gradient descent. Build each function as a sum of terms: constants, linear functions, convex even-degree polynomials and exponentials. Every term is convex, so every sum is too. With constraints, gradient descent runs inside a log-barrier method. The Python solver runs in your browser.</p>
+  <div class="formula">min f(x) &nbsp; subject to &nbsp; gᵢ(x) ≤ 0, &nbsp; i = 1…m, &nbsp; x ∈ ℝⁿ</div>
+
+  <div class="layout"><div class="left">
+  <section class="panel">
+    <div class="dims">
+      <div><label for="n">Variables</label><input id="n" type="number" min="1" max="6" value="2"></div>
+      <div><button id="addG" class="small">+ Add constraint</button></div>
+    </div>
+    <div id="fns"></div>
+    <div class="ell-opts" role="group" aria-label="Solver settings">
+      <div class="x0"><label>Starting point x⁰</label><span id="x0"></span></div>
+      <div><label>Step size</label>
+        <span class="seg" role="radiogroup" aria-label="step size rule">
+          <label title="Barzilai–Borwein: step length from the last two gradients, with a backtracking safeguard. Usually far faster."><input type="radio" name="rule" value="bb" checked><span>Barzilai–Borwein</span></label>
+          <label title="Classic backtracking (Armijo) line search."><input type="radio" name="rule" value="armijo"><span>backtracking</span></label>
+        </span></div>
+      <div><label for="tol">Tolerance</label><input id="tol" value="1e-6" style="width:90px"></div>
+      <div><label for="maxit">Max steps</label><input id="maxit" value="20000" style="width:90px"></div>
+    </div>
+    <div class="actions">
+      <button class="primary" id="solve" disabled>Minimize</button>
+    </div>
+    <div class="actions" id="examples"></div>
+    <div id="status">Loading Python…</div>
+  </section>
+  <section class="panel" id="result" hidden></section>
+  </div>
+  <aside>
+    <div class="panel"><div class="tex-h">Problem</div><div id="texAll"></div></div>
+    <p class="note"><b>Term types.</b> A constant c. A linear function a·x + b. A polynomial p(a·x + b), where p has even degree and p″(t) ≥ 0 for every t; the page proves this exactly with rational arithmetic. An exponential c·e^(a·x + b) with c ≥ 0. Each is convex, and sums of convex functions are convex.</p>
+    <p class="note"><b>Polynomials.</b> Enter the coefficients of p from the constant term up: “0, 0, 1” is t², “1, -2, 1” is (t − 1)², “0, 0, 6, -4, 1” is t⁴ − 4t³ + 6t². With t = x₁ − 3, “0, 0, 1” gives (x₁ − 3)². Add several polynomial terms to build x₁² + x₂² or (x₁ − x₂)⁴ + x₁².</p>
+    <p class="note"><b>Method.</b> Without constraints this is gradient descent. With constraints, gradient descent minimizes t·f(x) − Σ log(−gᵢ(x)) for t = 1, 10, 100, …, starting each round from the last point. The duality gap is then at most m/t, and λᵢ = −1/(t·gᵢ(x)) estimates the KKT multipliers. If the start violates a constraint, a Phase I run first finds a point strictly inside.</p>
+  </aside></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const subs = k => String(k).replace(/\d/g, d => "₀₁₂₃₄₅₆₇₈₉"[d]);
+let py, solveJson, checkJson;
+
+// ---- problem state -------------------------------------------------------------------------
+// term: {type: "const"|"lin"|"poly"|"exp", c, a: [..n], b, p: "0, 0, 1"}
+const T = {
+  c: v => ({type: "const", c: v}),
+  lin: (a, b) => ({type: "lin", a, b}),
+  poly: (a, b, p) => ({type: "poly", a, b, p}),
+  exp: (c, a, b) => ({type: "exp", c, a, b}),
+};
+const EXAMPLES = {
+  "Closest point in a disk": {n: 2, x0: ["0", "0"],
+    f: [T.poly(["1", "0"], "-3", "0, 0, 1"), T.poly(["0", "1"], "-2", "0, 0, 1")],
+    g: [[T.poly(["1", "0"], "0", "0, 0, 1"), T.poly(["0", "1"], "0", "0, 0, 1"), T.c("-4")]]},
+  "Exponential sum (no constraints)": {n: 2, x0: ["-1", "0.7"],
+    f: [T.exp("1", ["1", "3"], "-0.1"), T.exp("1", ["1", "-3"], "-0.1"), T.exp("1", ["-1", "0"], "-0.1")], g: []},
+  "Linear objective, curved region": {n: 2, x0: ["0", "0"],
+    f: [T.lin(["-1", "-1"], "0")],
+    g: [[T.poly(["1", "0"], "0", "0, 0, 0, 0, 1"), T.poly(["0", "1"], "0", "0, 0, 0, 0, 1"), T.c("-1")],
+        [T.exp("1", ["1", "0"], "0"), T.c("-2")]]},
+  "Flat quartic valley": {n: 2, x0: ["2", "-1"],
+    f: [T.poly(["1", "-1"], "0", "0, 0, 0, 0, 1"), T.poly(["1", "0"], "-1", "0, 0, 1")], g: []},
+  "Start outside (Phase I)": {n: 2, x0: ["4", "4"],
+    f: [T.lin(["1", "2"], "0")],
+    g: [[T.poly(["1", "0"], "-1", "0, 0, 1"), T.poly(["0", "1"], "-1", "0, 0, 1"), T.c("-1")],
+        [T.exp("1", ["-1", "-1"], "0"), T.c("-1")]]},
+  "Infeasible": {n: 2, x0: ["0", "0"],
+    f: [T.poly(["1", "0"], "0", "0, 0, 1"), T.poly(["0", "1"], "0", "0, 0, 1")],
+    g: [[T.poly(["1", "0"], "0", "0, 0, 1"), T.poly(["0", "1"], "0", "0, 0, 1"), T.c("-1")], [T.lin(["-1", "0"], "2")]]},
+};
+let S = structuredClone(EXAMPLES["Closest point in a disk"]);
+
+const newTerm = (type, n) => ({type, c: type === "const" ? "0" : "1", a: Array(n).fill("0").map((v, i) => i === 0 ? "1" : v), b: "0", p: "0, 0, 1"});
+const fnList = () => [["f", S.f], ...S.g.map((g, i) => ["g" + i, g])];
+const fnByKey = k => k === "f" ? S.f : S.g[+k.slice(1)];
+
+// ---- rendering the builder --------------------------------------------------------------
+const inp = (val, field, label, cls = "") => `<input class="${cls}" value="${val}" data-field="${field}" aria-label="${label}" inputmode="decimal">`;
+function affineInputs(t, n, what){
+  return t.a.slice(0, n).map((v, j) => `${j ? '<span class="op">+</span>' : ""}${inp(v, "a" + j, `${what} coefficient of x${j + 1}`)}<span>x${subs(j + 1)}</span>`).join("")
+    + `<span class="op">+</span>${inp(t.b, "b", what + " constant")}`;
+}
+function termHtml(t, k, n){
+  const sel = `<select data-field="type" aria-label="term type">${[["const", "constant"], ["lin", "linear"], ["poly", "polynomial"], ["exp", "exponential"]]
+    .map(([v, l]) => `<option value="${v}"${v === t.type ? " selected" : ""}>${l}</option>`).join("")}</select>`;
+  let body;
+  if (t.type === "const") body = `${inp(t.c, "c", "constant")}`;
+  else if (t.type === "lin") body = affineInputs(t, n, "linear term");
+  else if (t.type === "exp") body = `${inp(t.c, "c", "exponential coefficient c")}<span>· exp(</span>${affineInputs(t, n, "exponent")}<span>)</span>`;
+  else body = `<span>p(t), t =</span>${affineInputs(t, n, "inner")}<span>; p:</span>${inp(t.p, "p", "coefficients of p, constant term first", "pc")}<span class="pill" data-check></span>`;
+  return `<div class="term" data-term="${k}">${sel}${body}<button class="x" data-del-term aria-label="remove term">×</button></div>`;
+}
+function render(){
+  const n = S.n;
+  for (const [, terms] of fnList()) for (const t of terms) if (t.a) while (t.a.length < n) t.a.push("0");
+  while (S.x0.length < n) S.x0.push("0");
+  $("fns").innerHTML = fnList().map(([key, terms]) => {
+    const title = key === "f" ? "Objective  f(x)  to minimize" : `Constraint  g${subs(+key.slice(1) + 1)}(x) ≤ 0`;
+    return `<div class="fn" data-fn="${key}">
+      <div class="fn-head"><b>${title}</b>${key === "f" ? "" : `<button class="x" data-del-fn aria-label="remove constraint">×</button>`}</div>
+      ${terms.map((t, k) => termHtml(t, k, n)).join("")}
+      <div class="actions" style="margin-top:6px"><button class="small" data-add-term>+ term</button></div>
+      <div class="fn-tex" data-tex></div></div>`;
+  }).join("");
+  $("x0").innerHTML = S.x0.slice(0, n).map((v, j) => `<input value="${v}" data-x0="${j}" aria-label="starting x${j + 1}" inputmode="decimal">`).join(" ");
+  renderTex();
+  document.querySelectorAll(".term [data-check]").forEach(checkPill);
+}
+
+// ---- KaTeX ---------------------------------------------------------------------------------
+function parts(s){
+  s = String(s ?? "0").trim() || "0"; let neg = false;
+  if (s[0] === "-"){ neg = true; s = s.slice(1).trim(); } else if (s[0] === "+") s = s.slice(1);
+  const f = /^(\d+)\/(\d+)$/.exec(s);
+  if (f) return {neg, mag: `\\tfrac{${f[1]}}{${f[2]}}`, zero: +f[1] === 0, one: f[1] === f[2] && +f[1] !== 0};
+  if (s !== "" && !isNaN(s)) return {neg, mag: s, zero: +s === 0, one: +s === 1};
+  return {neg, mag: "\\text{?}", zero: false, one: false};
+}
+function sumTex(items){                 // items: [{coef: string, body: latex or ""}]
+  let out = "";
+  for (const {coef, body} of items){
+    const p = parts(coef); if (p.zero) continue;
+    const mag = body ? (p.one ? "" : p.mag) + body : p.mag;
+    out += out ? (p.neg ? " - " : " + ") + mag : (p.neg ? "-" : "") + mag;
+  }
+  return out;
+}
+const affTex = t => sumTex([...t.a.slice(0, S.n).map((a, j) => ({coef: a, body: `x_{${j + 1}}`})), {coef: t.b, body: ""}]) || "0";
+const isBareVar = t => { const nz = t.a.slice(0, S.n).map(parts).map((p, j) => [p, j]).filter(([p]) => !p.zero);
+  return parts(t.b).zero && nz.length === 1 && nz[0][0].one && !nz[0][0].neg ? `x_{${nz[0][1] + 1}}` : null; };
+function termTex(t){
+  if (t.type === "const") return [{coef: t.c, body: ""}];
+  if (t.type === "lin") return [...t.a.slice(0, S.n).map((a, j) => ({coef: a, body: `x_{${j + 1}}`})), {coef: t.b, body: ""}];
+  if (t.type === "exp"){ const e = affTex(t); return [{coef: t.c, body: `e^{${e}}`}]; }
+  const base = isBareVar(t) ?? `\\left(${affTex(t)}\\right)`;
+  return String(t.p).split(",").map((c, k) => ({coef: c.trim() || "0", body: k === 0 ? "" : k === 1 ? base : `${base}^{${k}}`}));
+}
+const fnTex = terms => sumTex(terms.flatMap(termTex)) || "0";
+function renderTex(){
+  if (!window.katex) return;
+  const opt = {displayMode: true, throwOnError: false};
+  document.querySelectorAll(".fn").forEach(el => {
+    const key = el.dataset.fn, terms = fnByKey(key);
+    katex.render((key === "f" ? "f(x) = " : `g_{${+key.slice(1) + 1}}(x) = `) + fnTex(terms) + (key === "f" ? "" : " \\le 0"), el.querySelector("[data-tex]"), opt);
+  });
+  const all = `\\begin{aligned}\\min\\;& ${fnTex(S.f)}` + (S.g.length ? `\\\\ \\text{s.t.}\\;& ` + S.g.map(g => `${fnTex(g)} \\le 0`).join("\\\\ &") : "") + `\\end{aligned}`;
+  katex.render(all, $("texAll"), opt);
+}
+
+// ---- convexity check of polynomial terms (exact, in Python) --------------------------------
+function checkPill(pill){
+  const term = pill.closest(".term"), t = fnByKey(term.closest(".fn").dataset.fn)[+term.dataset.term];
+  if (!checkJson){ pill.textContent = "checked when Python loads"; pill.className = "pill"; return; }
+  const r = JSON.parse(checkJson(JSON.stringify(String(t.p).split(",").map(s => s.trim() || "0"))));
+  pill.textContent = r.ok ? "convex ✓" : "✗ " + r.message;
+  pill.title = r.message;
+  pill.className = "pill " + (r.ok ? "tight" : "bad");
+}
+
+// ---- events ----------------------------------------------------------------------------------
+$("fns").addEventListener("input", e => {
+  const el = e.target, field = el.dataset.field; if (!field || field === "type") return;
+  const term = el.closest(".term"), t = fnByKey(el.closest(".fn").dataset.fn)[+term.dataset.term];
+  if (field[0] === "a" && field !== "a") t.a[+field.slice(1)] = el.value; else t[field] = el.value;
+  renderTex();
+  if (field === "p") checkPill(term.querySelector("[data-check]"));
+});
+$("fns").addEventListener("change", e => {
+  const el = e.target; if (el.dataset.field !== "type") return;
+  const term = el.closest(".term"), terms = fnByKey(el.closest(".fn").dataset.fn), k = +term.dataset.term;
+  const old = terms[k], fresh = newTerm(el.value, S.n);
+  if (old.a) fresh.a = old.a; if (old.b !== undefined) fresh.b = old.b;
+  terms[k] = fresh; render();
+});
+$("fns").addEventListener("click", e => {
+  const fnEl = e.target.closest(".fn"); if (!fnEl) return;
+  const key = fnEl.dataset.fn, terms = fnByKey(key);
+  if (e.target.matches("[data-add-term]")){ terms.push(newTerm("poly", S.n)); render(); }
+  else if (e.target.matches("[data-del-term]")){
+    terms.splice(+e.target.closest(".term").dataset.term, 1);
+    if (!terms.length) terms.push(newTerm("const", S.n));
+    render();
+  } else if (e.target.matches("[data-del-fn]")){ S.g.splice(+key.slice(1), 1); render(); }
+});
+$("x0").addEventListener("input", e => { if (e.target.dataset.x0 !== undefined) S.x0[+e.target.dataset.x0] = e.target.value; });
+$("addG").onclick = () => { S.g.push([newTerm("poly", S.n), {...newTerm("const", S.n), c: "-1"}]); render(); };
+$("n").onchange = () => { S.n = Math.max(1, Math.min(6, parseInt($("n").value) || 1)); $("n").value = S.n; render(); };
+$("examples").innerHTML = Object.keys(EXAMPLES).map(k => `<button data-ex="${k}">${k}</button>`).join("");
+$("examples").addEventListener("click", e => {
+  const k = e.target.dataset.ex; if (!k) return;
+  S = structuredClone(EXAMPLES[k]); $("n").value = S.n; render(); $("result").hidden = true;
+});
+
+// ---- numbers --------------------------------------------------------------------------------
+const sup = k => String(k).replace(/[-\d]/g, d => d === "-" ? "⁻" : "⁰¹²³⁴⁵⁶⁷⁸⁹"[d]);
+const fmt = (v, p = 6) => {
+  if (v === null || v === undefined) return "—";
+  if (!isFinite(v)) return String(v);
+  const a = Math.abs(v);
+  if (a === 0 || (a >= 1e-4 && a < 1e7)) return String(+v.toFixed(p));
+  const [m, e] = v.toExponential(2).split("e"); return `${+m}·10${sup(+e)}`;
+};
+const num = s => { s = String(s ?? "").trim() || "0"; return s.includes("/") ? s.split("/").map(Number).reduce((a, b) => a / b) : Number(s); };
+
+// JS evaluation of the same functions, used only for drawing
+function compile(terms){
+  const ts = terms.map(t => ({type: t.type, c: num(t.c), a: (t.a || []).slice(0, S.n).map(num), b: num(t.b),
+    p: String(t.p ?? "").split(",").map(num)}));
+  return x => ts.reduce((s, t) => {
+    if (t.type === "const") return s + t.c;
+    const u = t.a.reduce((acc, ai, j) => acc + ai * x[j], 0) + t.b;
+    if (t.type === "lin") return s + u;
+    if (t.type === "exp") return s + t.c * Math.exp(u);
+    let v = 0; for (let k = t.p.length - 1; k >= 0; k--) v = v * u + t.p[k]; return s + v;
+  }, 0);
+}
+
+// ---- solve -----------------------------------------------------------------------------------
+const payload = () => ({
+  n: S.n, x0: S.x0.slice(0, S.n).map(v => String(v).trim() || "0"),
+  f: S.f.map(clean), g: S.g.map(g => g.map(clean)),
+  tol: +$("tol").value || 1e-6, max_iter: parseInt($("maxit").value) || 20000,
+  rule: document.querySelector("input[name=rule]:checked").value,
+});
+function clean(t){
+  const z = v => String(v ?? "").trim() || "0";
+  return {type: t.type, c: z(t.c), a: (t.a || []).slice(0, S.n).map(z), b: z(t.b), p: String(t.p ?? "").split(",").map(z)};
+}
+$("solve").onclick = () => {
+  const p = payload(), box = $("result"); box.hidden = false;
+  if (!(p.tol > 0)){ box.innerHTML = `<h2 class="err">Check the tolerance</h2><p>Use a positive number such as 1e-6.</p>`; return; }
+  $("status").textContent = "Running gradient descent…"; $("solve").disabled = true;
+  setTimeout(() => {
+    const r = JSON.parse(solveJson(JSON.stringify(p)));
+    showResult(r, p);
+    $("status").textContent = "Ready."; $("solve").disabled = false;
+  }, 20);
+};
+
+function showResult(r, p){
+  const box = $("result");
+  if (r.status === "error"){ box.innerHTML = `<h2 class="err">Check your input</h2><p>${r.message}.</p>`; return; }
+  const m = S.g.length, it = r.iterations;
+  const B = {optimal: ["ok", "Optimal"], infeasible: ["err", "Infeasible"], relaxed: ["err", "No strictly feasible point"],
+    unbounded: ["err", "Unbounded below"], diverging: ["err", "No minimizer found"], iteration_limit: ["err", "Step limit reached"]}[r.status];
+  let h = `<h2><span class="badge ${B[0]}">${B[1]}</span> <span class="note">gradient descent, ${r.rule === "bb" ? "Barzilai–Borwein steps" : "backtracking line search"}${m ? ", log-barrier" : ""}</span></h2>`;
+  const xs = `<div class="big">${r.x.map((v, j) => `x${subs(j + 1)} = ${fmt(v)}`).join("<br>")}</div>`;
+  const dropped = r.dropped?.length ? `<p class="note">Constraint${r.dropped.length > 1 ? "s" : ""} ${r.dropped.map(i => "g" + subs(i)).join(", ")} do${r.dropped.length > 1 ? "" : "es"} not depend on x and always hold, so ${r.dropped.length > 1 ? "they were" : "it was"} set aside.</p>` : "";
+
+  if (r.status === "optimal"){
+    h += `<p>${m ? `Found after ${it} gradient steps${r.phase1 ? `, ${r.phase1.iterations} of them in Phase I to get strictly inside the feasible set` : ""}.` : `Gradient descent stopped after ${it} steps with ‖∇f‖ = ${fmt(r.grad_norm)}.`}</p>
+      ${xs}<div class="big">f(x) = ${fmt(r.f, 8)}</div>`;
+    if (m) h += `<p class="note">Guarantee: f(x) is within about m/t = ${fmt(r.gap)} of the true minimum (the duality-gap bound of the barrier method). KKT stationarity residual ‖∇f + Σλᵢ∇gᵢ‖ = ${fmt(r.kkt)}.</p>`;
+    else h += `<p class="note">For a convex function, ∇f = 0 means a global minimum. Near a flat minimum, such as a quartic one, a small gradient pins down f(x) much more precisely than x.</p>`;
+  } else if (r.status === "infeasible"){
+    h += r.reason === "constant"
+      ? `<p>Constraint g${subs(r.which)} does not depend on x and is always positive, so it can never hold.</p>`
+      : `<p>No point satisfies all the constraints. Phase I minimized s subject to gᵢ(x) ≤ s and found that s cannot go below ${fmt(r.s_lower)} > 0. The search stayed within distance ${fmt(r.phase1_radius)} of the starting point, which keeps Phase I from running off to infinity.</p>`;
+  } else if (r.status === "relaxed"){
+    h += `<div class="warn"><p>The constraints have no strictly feasible point (Slater's condition fails), so the log-barrier method cannot be used as stated. This happens with constraints like (x₁ − 1)² ≤ 0, which hold only on a line, or e^x ≤ 0, which never holds but comes arbitrarily close. Below is the answer to the relaxed problem gᵢ(x) ≤ ${fmt(r.delta)}. It can differ noticeably from the true optimum, especially with high-degree polynomial constraints, and if the original problem is infeasible it is meaningless.</p></div>${xs}<div class="big">f(x) = ${fmt(r.f, 8)} (relaxed)</div>`;
+  } else if (r.status === "unbounded"){
+    h += `<p>f decreases without bound over the feasible set: gradient descent reached f(x) = ${fmt(r.f)}.</p>`;
+  } else if (r.status === "diverging"){
+    h += `<p>The iterates run off to infinity while f keeps decreasing slowly, so f probably approaches its infimum only as ‖x‖ → ∞ and has no minimizer (like e^(−x)). Last point:</p>${xs}<div class="big">f(x) = ${fmt(r.f, 8)}</div>`;
+  } else {
+    h += `<p>Stopped after ${it} steps without meeting the tolerance. Try the other step-size rule, a looser tolerance, more steps, or a starting point closer to the answer. Best point so far:</p>${xs}<div class="big">f(x) = ${fmt(r.f, 8)}</div>`;
+  }
+  h += dropped;
+
+  if (m && r.x && ["optimal", "relaxed", "iteration_limit"].includes(r.status)){
+    const rows = r.g.map((gv, i) => {
+      const lam = r.lam?.[i], active = lam !== undefined && Math.abs(gv) < 1e-4 * Math.max(1, Math.abs(r.f));
+      return `<tr><th>g${subs(i + 1)}</th><td>${fmt(gv)}</td><td>${fmt(lam)}</td><td>${lam === undefined ? "" : active ? '<span class="pill tight">active</span>' : '<span class="pill">inactive</span>'}</td></tr>`;
+    }).join("");
+    h += `<h3>Constraints at the solution</h3><div class="scroll"><table class="cs"><tr><th></th><th>gᵢ(x)</th><th>multiplier λᵢ</th><th></th></tr>${rows}</table></div>
+      <p class="note">Complementary slackness: an inactive constraint (gᵢ &lt; 0) gets λᵢ ≈ 0. An active constraint (gᵢ ≈ 0) can have λᵢ &gt; 0, which is how much the minimum would fall per unit of loosening.</p>`;
+  }
+  if (S.n <= 2 && r.x) h += `<h3>${S.n === 2 ? "Level sets and the path" : "The function and the path"}</h3><canvas class="cplot" id="cplot" role="img" aria-label="plot of the objective, the constraints and the gradient descent path"></canvas>
+    <p class="note">${S.n === 2 ? "Contours of f; the shaded area violates a constraint and the coloured curves are the constraint boundaries gᵢ = 0." : "f over x; the shaded part violates a constraint."} ${r.path1.length > 1 ? "Dashed: Phase I, looking for a strictly feasible point. " : ""}Solid: gradient descent${m ? " on the barrier problems" : ""}. Circle: start; dot: final point.</p>`;
+  if (r.path2.length > 2 && ["optimal", "iteration_limit", "relaxed"].includes(r.status)) h += `<h3>Convergence</h3><svg class="conv" id="conv" viewBox="0 0 600 200" role="img" aria-label="objective error by step"></svg>`;
+  if (r.outer.length){
+    h += `<details><summary>Barrier rounds (${r.outer.length})</summary><div class="scroll"><table class="cs"><tr><th>t</th><th>f(x)</th><th>gap bound m/t</th><th>gradient steps</th><th>ended by</th></tr>
+      ${r.outer.map(o => `<tr><td>${fmt(o.t)}</td><td>${fmt(o.f, 8)}</td><td>${fmt(o.gap)}</td><td>${o.steps}</td><td>${{converged: "‖∇φ‖ ≤ tol·t", stalled: "no further progress", budget: "step limit", unbounded: "divergence", overflow: "overflow"}[o.why] || o.why}</td></tr>`).join("")}
+      </table></div><p class="note">Each round minimizes φ(x) = t·f(x) − Σ log(−gᵢ(x)) by gradient descent, starting from the previous round's point. Raising t lets the point move closer to the boundary, so the gap bound shrinks tenfold per round.</p></details>`;
+  }
+  box.innerHTML = h;
+  last = r;
+  drawAll();
+}
+
+// ---- plots -------------------------------------------------------------------------------------
+let last = null;
+const css = v => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+document.addEventListener("themechange", () => drawAll());
+function drawAll(){ if (!last) return; if ($("cplot")) (S.n === 2 ? plot2 : plot1)(last); if ($("conv")) convPlot(last); }
+
+function view(r, dims){
+  const pts = [...r.path1, ...r.path2, r.x, r.x0];
+  return [...Array(dims)].map((_, j) => {
+    const vs = pts.map(p => p[j]).filter(isFinite);
+    let lo = Math.min(...vs), hi = Math.max(...vs), span = Math.max(hi - lo, 1e-9);
+    const pad = Math.max(span * .25, 0.5);
+    return [lo - pad, hi + pad];
+  });
+}
+function setupCanvas(cv, W, H){
+  const dpr = window.devicePixelRatio || 1;
+  cv.width = W * dpr; cv.height = H * dpr; cv.style.aspectRatio = `${W}/${H}`;
+  const c = cv.getContext("2d"); c.setTransform(dpr, 0, 0, dpr, 0, 0); return c;
+}
+const GCOL = ["--accent", "--bad", "--class2", "--pivot", "--ink", "--muted"];
+
+function plot2(r){
+  const W = 600, H = 450, cv = $("cplot"), c = setupCanvas(cv, W, H);
+  let [[x0, x1], [y0, y1]] = view(r, 2);
+  const sx = (x1 - x0) / W, sy = (y1 - y0) / H;                 // equal units on both axes
+  if (sx > sy){ const m = (y0 + y1) / 2, h = (x1 - x0) * H / W / 2; y0 = m - h; y1 = m + h; }
+  else { const m = (x0 + x1) / 2, w = (y1 - y0) * W / H / 2; x0 = m - w; x1 = m + w; }
+  const X = x => (x - x0) / (x1 - x0) * W, Y = y => H - (y - y0) / (y1 - y0) * H;
+  const f = compile(S.f), gs = S.g.map(compile), NX = 150, NY = 112;
+  const F = [], G = gs.map(() => []);
+  for (let j = 0; j <= NY; j++){
+    const y = y0 + (y1 - y0) * j / NY; F.push([]); G.forEach(a => a.push([]));
+    for (let i = 0; i <= NX; i++){
+      const x = x0 + (x1 - x0) * i / NX; F[j].push(f([x, y])); gs.forEach((g, k) => G[k][j].push(g([x, y])));
+    }
+  }
+  c.fillStyle = css("--card"); c.fillRect(0, 0, W, H);
+  // shade cells that violate a constraint
+  c.fillStyle = css("--shade");
+  const cw = W / NX, ch = H / NY;
+  for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++){
+    const yc = (j + .5), xc = (i + .5);
+    if (G.some(a => (a[j][i] + a[j][i + 1] + a[j + 1][i] + a[j + 1][i + 1]) / 4 > 0)) c.fillRect(i * cw, H - (j + 1) * ch, cw + .5, ch + .5);
+  }
+  // contour levels at quantiles of f over the view (well spread even for exponentials)
+  const vals = F.flat().filter(isFinite).sort((a, b) => a - b);
+  const levels = [...new Set([...Array(14)].map((_, k) => vals[Math.floor((k + .5) / 14 * (vals.length - 1))]))];
+  const contour = (Z, L) => {
+    c.beginPath();
+    for (let j = 0; j < NY; j++) for (let i = 0; i < NX; i++){
+      const v = [Z[j][i], Z[j][i + 1], Z[j + 1][i + 1], Z[j + 1][i]], P = [[i, j], [i + 1, j], [i + 1, j + 1], [i, j + 1]], hits = [];
+      for (let e = 0; e < 4; e++){
+        const a = v[e], b = v[(e + 1) % 4];
+        if (isFinite(a) && isFinite(b) && (a - L) * (b - L) < 0){
+          const t = (L - a) / (b - a), p = P[e], q = P[(e + 1) % 4];
+          hits.push([(p[0] + t * (q[0] - p[0])) * cw, H - (p[1] + t * (q[1] - p[1])) * ch]);
+        }
+      }
+      for (let k = 0; k + 1 < hits.length; k += 2){ c.moveTo(...hits[k]); c.lineTo(...hits[k + 1]); }
+    }
+    c.stroke();
+  };
+  c.strokeStyle = css("--muted"); c.globalAlpha = .45; c.lineWidth = 1;
+  levels.forEach(L => contour(F, L));
+  c.globalAlpha = 1; c.lineWidth = 2.2;
+  G.forEach((Z, k) => { c.strokeStyle = css(GCOL[k % GCOL.length]); contour(Z, 0); });
+  // axes
+  c.strokeStyle = css("--rule"); c.lineWidth = 1;
+  if (x0 < 0 && x1 > 0){ c.beginPath(); c.moveTo(X(0), 0); c.lineTo(X(0), H); c.stroke(); }
+  if (y0 < 0 && y1 > 0){ c.beginPath(); c.moveTo(0, Y(0)); c.lineTo(W, Y(0)); c.stroke(); }
+  drawPaths(c, r, p => [X(p[0]), Y(p[1])]);
+  c.fillStyle = css("--muted"); c.font = '11px "JetBrains Mono", monospace';
+  c.fillText(`x₁ ∈ [${fmt(x0, 3)}, ${fmt(x1, 3)}]`, 6, H - 6); c.fillText(`x₂ ∈ [${fmt(y0, 3)}, ${fmt(y1, 3)}]`, 6, 14);
+  S.g.forEach((_, k) => { c.fillStyle = css(GCOL[k % GCOL.length]); c.fillText(`g${subs(k + 1)} = 0`, W - 70, 16 + 14 * k); });
+}
+function drawPaths(c, r, P){
+  const line = (pts, dash, col, w) => {
+    if (pts.length < 2) return;
+    c.setLineDash(dash); c.strokeStyle = col; c.lineWidth = w; c.beginPath();
+    pts.forEach((p, k) => k ? c.lineTo(...P(p)) : c.moveTo(...P(p))); c.stroke(); c.setLineDash([]);
+  };
+  line(r.path1, [5, 4], css("--muted"), 1.5);
+  line(r.path2, [], css("--ink"), 1.6);
+  c.fillStyle = css("--ink");
+  if (r.path2.length < 200) r.path2.forEach(p => { c.beginPath(); c.arc(...P(p), 2, 0, 7); c.fill(); });
+  const s = P(r.x0); c.strokeStyle = css("--ink"); c.lineWidth = 2; c.beginPath(); c.arc(...s, 6, 0, 7); c.stroke();
+  const e = P(r.x); c.fillStyle = css("--accent"); c.beginPath(); c.arc(...e, 6, 0, 7); c.fill();
+  c.strokeStyle = css("--card"); c.lineWidth = 1.5; c.stroke();
+}
+function plot1(r){
+  const W = 600, H = 360, cv = $("cplot"), c = setupCanvas(cv, W, H);
+  const [[x0, x1]] = view(r, 1), f = compile(S.f), gs = S.g.map(compile), N = 600;
+  const xs = [...Array(N + 1)].map((_, i) => x0 + (x1 - x0) * i / N), fs = xs.map(x => f([x]));
+  const pathF = [...r.path1, ...r.path2, r.x].map(p => f(p)).filter(isFinite);
+  let lo = Math.min(...fs.filter(isFinite), ...pathF), hi = Math.max(...pathF, lo + 1e-9);
+  hi = Math.min(Math.max(...fs.filter(isFinite)), hi + (hi - lo) * 1.5 + 1e-9);
+  const pad = (hi - lo) * .1 || 1; lo -= pad; hi += pad;
+  const X = x => (x - x0) / (x1 - x0) * W, Y = y => H - (y - lo) / (hi - lo) * H;
+  c.fillStyle = css("--card"); c.fillRect(0, 0, W, H);
+  c.fillStyle = css("--shade");
+  xs.forEach((x, i) => { if (i < N && gs.some(g => g([(x + xs[i + 1]) / 2]) > 0)) c.fillRect(X(x), 0, W / N + .5, H); });
+  c.strokeStyle = css("--rule"); c.lineWidth = 1;
+  if (x0 < 0 && x1 > 0){ c.beginPath(); c.moveTo(X(0), 0); c.lineTo(X(0), H); c.stroke(); }
+  if (lo < 0 && hi > 0){ c.beginPath(); c.moveTo(0, Y(0)); c.lineTo(W, Y(0)); c.stroke(); }
+  c.strokeStyle = css("--accent"); c.lineWidth = 2; c.beginPath();
+  xs.forEach((x, i) => { const y = Math.max(-1e6, Math.min(1e6, Y(fs[i]))); i ? c.lineTo(X(x), y) : c.moveTo(X(x), y); }); c.stroke();
+  drawPaths(c, {...r, path1: r.path1.map(p => [p[0], f(p)]), path2: r.path2.map(p => [p[0], f(p)]), x: [r.x[0], f(r.x)], x0: [r.x0[0], f(r.x0)]}, p => [X(p[0]), Y(p[1])]);
+  c.fillStyle = css("--muted"); c.font = '11px "JetBrains Mono", monospace';
+  c.fillText(`x₁ ∈ [${fmt(x0, 3)}, ${fmt(x1, 3)}]`, 6, H - 6);
+}
+function convPlot(r){
+  const f = compile(S.f), fx = f(r.x), W = 600, H = 200, L = 46;
+  const ys = r.path2.map(p => Math.log10(Math.abs(f(p) - fx) + 1e-16));
+  const lo = Math.max(-16, Math.min(...ys)), hi = Math.max(...ys, lo + 1);
+  const X = k => L + k / (ys.length - 1) * (W - L - 8), Y = v => 10 + (hi - Math.max(v, lo)) / (hi - lo) * (H - 34);
+  const d = ys.map((v, k) => `${k ? "L" : "M"}${X(k).toFixed(1)},${Y(v).toFixed(1)}`).join("");
+  $("conv").innerHTML = `<line class="ax" x1="${L}" y1="10" x2="${L}" y2="${H - 24}"/><line class="ax" x1="${L}" y1="${H - 24}" x2="${W - 8}" y2="${H - 24}"/>
+    <path d="${d}"/><text x="4" y="16">10${sup(Math.round(hi))}</text><text x="4" y="${H - 26}">10${sup(Math.round(lo))}</text>
+    <text x="${L}" y="${H - 8}">|f(xₖ) − f(final)| over ${r.phase2_iterations ?? r.iterations} gradient steps${r.path2.length < (r.phase2_iterations ?? r.iterations) ? " (sampled)" : ""}</text>`;
+}
+
+render();
+window.addEventListener("load", renderTex);
+(async () => {
+  try {
+    py = await loadPyodide();
+    py.runPython(await (await fetch("convex.py")).text());
+    solveJson = py.globals.get("solve_json");
+    checkJson = py.globals.get("check_json");
+    document.querySelectorAll(".term [data-check]").forEach(checkPill);
+    $("solve").disabled = false;
+    $("status").textContent = "Ready.";
+  } catch (e) {
+    $("status").textContent = "Could not load Python: " + e.message;
+  }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Zero-sum game solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <nav class="tools" id="tools" aria-label="Solvers"></nav>
+  <h1>Zero-sum game</h1>
+  <p class="lede">Find the mixed Nash equilibrium of a two-player zero-sum game. Enter the payoff matrix from the row player's point of view: the row player wants it large, the column player wants it small. Entries can be integers, decimals or fractions.</p>
+  <div class="formula">max v &nbsp; s.t. &nbsp; Σᵢ Mᵢⱼ xᵢ ≥ v for every column j, &nbsp; Σᵢ xᵢ = 1, &nbsp; x ≥ 0</div>
+
+  <section class="panel">
+    <div class="dims">
+      <div><label for="m">Row strategies</label><input id="m" type="number" min="2" max="8" value="3"></div>
+      <div><label for="n">Column strategies</label><input id="n" type="number" min="2" max="8" value="3"></div>
+    </div>
+    <div class="scroll"><table class="grid" id="grid"></table></div>
+    <div class="actions">
+      <button class="primary" id="solve" disabled>Find equilibrium</button>
+      <button data-ex="rps">Rock–paper–scissors</button>
+      <button data-ex="pennies">Matching pennies</button>
+      <button data-ex="saddle">Saddle point</button>
+    </div>
+    <div id="status">Loading Python…</div>
+  </section>
+  <section class="panel" id="result" hidden></section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const dim = el => Math.max(2, Math.min(8, parseInt(el.value) || 2));
+const EX = {
+  rps: [["0","-1","1"],["1","0","-1"],["-1","1","0"]],
+  pennies: [["1","-1"],["-1","1"]],
+  saddle: [["3","2","4"],["1","0","5"]],
+};
+let M = EX.rps, solver;
+
+function render(){
+  const m = dim($("m")), n = dim($("n"));
+  let h = "<tr><th></th>" + [...Array(n)].map((_, j) => `<th>Col ${j + 1}</th>`).join("") + "</tr>";
+  for (let i = 0; i < m; i++)
+    h += `<tr><td class="row-label">Row ${i + 1}</td>` + [...Array(n)].map((_, j) =>
+      `<td><input value="${M[i]?.[j] ?? "0"}" aria-label="payoff row ${i + 1} column ${j + 1}" inputmode="decimal"></td>`).join("") + "</tr>";
+  $("grid").innerHTML = h;
+}
+function readM(){
+  const m = dim($("m")), n = dim($("n"));
+  const v = [...document.querySelectorAll("#grid input")].map(i => i.value.trim() || "0");
+  return Array.from({length: m}, (_, i) => v.slice(i * n, (i + 1) * n));
+}
+$("m").onchange = $("n").onchange = () => { M = readM(); render(); };
+document.querySelectorAll("[data-ex]").forEach(b => b.onclick = () => {
+  M = EX[b.dataset.ex]; $("m").value = M.length; $("n").value = M[0].length; render();
+});
+
+function bars(vals, payoffs, label, v, better){
+  return vals.map((p, i) => {
+    const best = Math.abs(payoffs[i] - v) < 1e-9;
+    return `<div class="barrow"><span>${label} ${i + 1}</span>
+      <div class="track" role="img" aria-label="probability ${(p * 100).toFixed(1)} percent"><div class="fill${p > 1e-9 ? "" : " off"}" style="width:${p * 100}%"></div></div>
+      <span>${(p * 100).toFixed(1)}%</span></div>
+      <div class="note" style="margin:-2px 0 6px 100px">payoff vs opponent's mix: ${+payoffs[i].toFixed(4)}${best ? " = v (best response)" : better}</div>`;
+  }).join("");
+}
+
+$("solve").onclick = () => {
+  M = readM();
+  const m = M.length, n = M[0].length, box = $("result"); box.hidden = false;
+  const A = [...Array(n)].map((_, j) => [...M.map(r => negs(r[j])), "1"]);
+  A.push([...Array(m).fill("1"), "0"]);
+  const r = solver({
+    c: [...Array(m).fill("0"), "1"], A, b: [...Array(n).fill("0"), "1"],
+    rel: [...Array(n).fill("<="), "="], sign: [...Array(m).fill(">="), "free"],
+  });
+  if (r.status !== "optimal"){ box.innerHTML = `<h2 class="err">${r.status === "error" ? "Check your input" : "No solution"}</h2><p>${r.message || "The solver did not return an optimum."}</p>`; return; }
+  const x = r.x_float.slice(0, m), y = r.y_float.slice(0, n), v = r.x_float[m];
+  const rowPay = M.map(row => row.reduce((s, e, j) => s + pf(e) * y[j], 0));
+  const colPay = M[0].map((_, j) => M.reduce((s, row, i) => s + pf(row[j]) * x[i], 0));
+  box.innerHTML = `<h2><span class="badge ok">Equilibrium found</span></h2>
+    <div class="big">value of the game v = ${shown(r.x[m], v)}</div>
+    <p class="note">Neither player can do better by changing strategy alone. The column player's mix is the dual solution of the same linear program, so both players are solved by one simplex run.</p>
+    <div class="two">
+      <div><h3>Row player (maximizer)</h3>${bars(x, rowPay, "Row", v, " (worse than v)")}</div>
+      <div><h3>Column player (minimizer)</h3>${bars(y, colPay, "Col", v, " (worse than v)")}</div>
+    </div>
+    <p class="note">Complementary slackness at work: a strategy is played with positive probability only if it is a best response to the opponent's mix.</p>`;
+};
+
+render();
+(async () => {
+  try { solver = await loadSolver(); $("solve").disabled = false; $("status").textContent = "Ready."; }
+  catch (e) { $("status").textContent = "Could not load Python: " + e.message; }
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,102 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Diet problem</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <nav class="tools" id="tools" aria-label="Solvers"></nav>
+  <h1>Diet problem</h1>
+  <p class="lede">Choose servings of each food to meet nutrient requirements at minimum cost. Leave a minimum or maximum blank if there is no such limit. The result includes the shadow price of each limit, which is the dual variable of the linear program.</p>
+  <div class="formula">min Σⱼ costⱼ xⱼ &nbsp; s.t. &nbsp; min ≤ Σⱼ amountᵢⱼ xⱼ ≤ max for each nutrient i, &nbsp; x ≥ 0</div>
+
+  <section class="panel">
+    <div class="dims">
+      <div><label for="nf">Foods</label><input id="nf" type="number" min="1" max="8" value="4"></div>
+      <div><label for="nn">Nutrients</label><input id="nn" type="number" min="1" max="6" value="3"></div>
+    </div>
+    <div class="scroll"><table class="grid" id="grid"></table></div>
+    <div class="actions">
+      <button class="primary" id="solve" disabled>Minimize cost</button>
+      <button id="example">Reset example</button>
+    </div>
+    <div id="status">Loading Python…</div>
+  </section>
+  <section class="panel" id="result" hidden></section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const lim = (el, hi) => Math.max(1, Math.min(hi, parseInt(el.value) || 1));
+const EX = {
+  foods: ["Oatmeal", "Chicken", "Milk", "Beans"], cost: ["0.30", "2.40", "0.60", "0.50"],
+  nut: [["Calories", ["110", "205", "160", "260"], "2000", "2500"],
+        ["Protein (g)", ["4", "32", "8", "14"], "55", ""],
+        ["Calcium (mg)", ["2", "12", "285", "80"], "800", ""]],
+};
+let D = JSON.parse(JSON.stringify(EX)), solver;
+
+function read(){
+  const nf = lim($("nf"), 8), nn = lim($("nn"), 6);
+  const v = [...document.querySelectorAll("#grid input")].map(i => i.value.trim());
+  let k = 0; const d = {foods: v.slice(k, k += nf), cost: v.slice(k, k += nf), nut: []};
+  for (let i = 0; i < nn; i++){ const name = v[k++], amt = v.slice(k, k += nf), mn = v[k++], mx = v[k++]; d.nut.push([name, amt, mn, mx]); }
+  return d;
+}
+function render(){
+  const nf = lim($("nf"), 8), nn = lim($("nn"), 6), cell = (v, w, l) => `<td class="txt"><input value="${v}" aria-label="${l}" style="width:${w}px"></td>`;
+  let h = "<tr><th></th>" + [...Array(nf)].map((_, j) => cell(D.foods[j] ?? "Food " + (j + 1), 90, "food name " + (j + 1))).join("") + "<th></th><th></th></tr>";
+  h += `<tr><td class="row-label">cost per serving</td>` + [...Array(nf)].map((_, j) => cell(D.cost[j] ?? "1", 90, "cost " + (j + 1))).join("") + `<th>min</th><th>max</th></tr>`;
+  for (let i = 0; i < nn; i++){
+    const n = D.nut[i] ?? ["Nutrient " + (i + 1), [], "0", ""];
+    h += `<tr>${cell(n[0], 110, "nutrient name " + (i + 1))}` + [...Array(nf)].map((_, j) => cell(n[1][j] ?? "0", 90, `amount ${i + 1},${j + 1}`)).join("") + cell(n[2], 70, "minimum " + (i + 1)) + cell(n[3], 70, "maximum " + (i + 1)) + "</tr>";
+  }
+  $("grid").innerHTML = h;
+}
+$("nf").onchange = $("nn").onchange = () => { D = read(); render(); };
+$("example").onclick = () => { D = JSON.parse(JSON.stringify(EX)); $("nf").value = 4; $("nn").value = 3; render(); };
+
+$("solve").onclick = () => {
+  D = read(); const nf = D.foods.length, box = $("result"); box.hidden = false;
+  const A = [], b = [], rel = [], meta = [];
+  D.nut.forEach(([name, amt, mn, mx]) => {
+    if (mn !== ""){ A.push(amt.map(a => a || "0")); b.push(mn); rel.push(">="); meta.push({name, kind: "min", lim: mn}); }
+    if (mx !== ""){ A.push(amt.map(a => a || "0")); b.push(mx); rel.push("<="); meta.push({name, kind: "max", lim: mx}); }
+  });
+  if (!A.length){ box.innerHTML = `<h2 class="err">No requirements</h2><p>Enter at least one minimum or maximum.</p>`; return; }
+  const r = solver({c: D.cost.map(c => negs(c || "0")), A, b, rel, sign: Array(nf).fill(">=")});
+  if (r.status !== "optimal"){
+    const msg = {infeasible: "No combination of foods meets all the limits. Relax a requirement or add a food.", unbounded: "Unexpected unbounded result."}[r.status] || r.message;
+    box.innerHTML = `<h2><span class="badge err">${r.status === "error" ? "Check your input" : r.status}</span></h2><p>${msg}</p>`; return;
+  }
+  const cost = -r.obj_float, costS = r.obj[0] === "-" ? r.obj.slice(1) : "-" + r.obj;
+  const foodRows = D.foods.map((f, j) => `<tr><th>${f}</th><td>${shown(r.x[j], r.x_float[j])}</td><td>${r.x_float[j] > 1e-9 ? "in the diet" : "w = " + +(r.w_float[j]).toFixed(4)}</td></tr>`).join("");
+  const nutRows = meta.map((m, i) => {
+    const intake = pf(m.lim) - r.slack_float[i], price = -r.y_float[i];
+    return `<tr><th>${m.name} ${m.kind === "min" ? "≥" : "≤"} ${m.lim}</th><td>${+intake.toFixed(4)}</td>
+      <td>${Math.abs(r.slack_float[i]) < 1e-9 ? '<span class="pill tight">tight</span>' : '<span class="pill">slack</span>'}</td>
+      <td>${Math.abs(price) < 1e-9 ? "0" : (price > 0 ? "+" : "") + +price.toFixed(4)}</td></tr>`;
+  }).join("");
+  box.innerHTML = `<h2><span class="badge ok">Optimal diet</span></h2>
+    <div class="big">minimum cost = ${shown(costS, cost)}</div>
+    <div class="two"><div class="scroll"><table class="cs"><tr><th>food</th><th>servings</th><th>reduced cost</th></tr>${foodRows}</table>
+      <p class="note">For a food left out, w is how much its price must fall before it enters the optimal diet.</p></div>
+    <div class="scroll"><table class="cs"><tr><th>limit</th><th>intake</th><th>status</th><th>shadow price</th></tr>${nutRows}</table>
+      <p class="note">Shadow price: change in total cost if that limit is raised by one unit. It is zero for a limit with slack, which is complementary slackness.</p></div></div>`;
+};
+
+render();
+(async () => {
+  try { solver = await loadSolver(); $("solve").disabled = false; $("status").textContent = "Ready."; }
+  catch (e) { $("status").textContent = "Could not load Python: " + e.message; }
+})();
+</script>
+</body>
+</html>

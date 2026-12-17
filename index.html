@@ -1,0 +1,388 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Simplex solver</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
+<script src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
+<link rel="stylesheet" href="style.css">
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <nav class="tools" id="tools" aria-label="Solvers"></nav>
+  <div class="title-row">
+    <h1>Simplex solver</h1>
+    <span class="info">
+      <button type="button" class="info-btn" aria-label="AI disclosure" aria-describedby="ai-note">i</button>
+      <span class="tip" role="tooltip" id="ai-note">This project was made with the help of Claude with the main objective of making a convenient calculator for learning/demonstrating the algorithms used in AI/ML technology.</span>
+    </span>
+  </div>
+  <p class="lede">Solve a linear program with the two-phase simplex method, or check whether it is feasible at all with the ellipsoid method. The Python solvers run in your browser, so nothing is sent to a server. Each constraint can be ≤, ≥ or =, and each variable can be ≥ 0, ≤ 0 or free. Entries can be integers, decimals, or fractions like 1/3.</p>
+  <div class="formula">max cᵀx &nbsp; subject to &nbsp; Ax {≤, ≥, =} b, &nbsp; x ≥ 0, ≤ 0 or free</div>
+
+  <div class="layout"><div class="left">
+  <section class="panel">
+    <div class="dims">
+      <div><label for="n">Variables</label><input id="n" type="number" min="1" max="10" value="2"></div>
+      <div><label for="m">Constraints</label><input id="m" type="number" min="1" max="10" value="3"></div>
+    </div>
+    <div class="scroll"><table class="grid" id="grid"></table></div>
+    <div class="actions">
+      <button class="primary" id="solve" disabled>Solve (simplex)</button>
+      <button class="primary" id="ellipsoid" disabled>Check feasibility (ellipsoid)</button>
+    </div>
+    <div class="actions">
+      <button id="example">Load example</button>
+      <button id="exFar">Ellipsoid example</button>
+      <button id="exBad">Infeasible example</button>
+    </div>
+    <div class="ell-opts" role="group" aria-label="Ellipsoid method settings">
+      <div><label>Ellipsoid cuts</label>
+        <span class="seg" role="radiogroup" aria-label="cut type">
+          <label title="Cut at the violated constraint itself. Converges faster and is more robust in floating point."><input type="radio" name="cut" value="deep" checked><span>deep</span></label>
+          <label title="Textbook version: every cut passes through the centre."><input type="radio" name="cut" value="central"><span>central (textbook)</span></label>
+        </span></div>
+      <div><label for="eps">Tolerance ε</label><input id="eps" value="1e-6" inputmode="decimal"></div>
+      <div><label for="radius">Search radius R</label><input id="radius" placeholder="auto" inputmode="decimal"></div>
+    </div>
+    <div id="status">Loading Python…</div>
+  </section>
+
+  <section class="panel" id="result" hidden></section>
+  </div>
+  <aside>
+    <div class="panel"><div class="tex-h">Primal</div><div id="texP"></div></div>
+    <div class="panel"><div class="tex-h">Dual</div><div id="texD"></div></div>
+    <p class="note">Both programs update as you type. Each primal constraint gives one dual variable yᵢ (≤ gives yᵢ ≥ 0, ≥ gives yᵢ ≤ 0, = gives a free yᵢ). Each primal variable gives one dual constraint (≥ 0 gives ≥, ≤ 0 gives ≤, free gives =).</p>
+    <p class="note">The ellipsoid check ignores the objective. It asks only whether some x satisfies every constraint to within ε. The search radius R defaults to a bound computed from the data: if the program has a solution, it has one within distance R of the origin.</p>
+  </aside></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let py, solveJson, ellJson;
+const EXAMPLES = {
+  basic: {c:["3","2"], A:[["1","1"],["1","3"],["1","0"]], b:["4","6","3"], rel:["<=","<=","<="], sign:[">=",">="]},
+  far:   {c:["1","1"], A:[["1","1"],["2","1"],["1","3"]], b:["5","10","15"], rel:[">=","<=","<="], sign:[">=",">="]},
+  bad:   {c:["1","1"], A:[["1","1"],["1","2"],["1","0"]], b:["2","6","3"], rel:["<=",">=",">="], sign:[">=",">="]},
+};
+let data = structuredClone(EXAMPLES.basic);
+
+const dim = el => Math.max(1, Math.min(10, parseInt(el.value) || 1));
+const subs = k => String(k).replace(/\d/g, d => "₀₁₂₃₄₅₆₇₈₉"[d]);
+const sub = i => "x" + subs(i + 1);
+
+function readGrid(){
+  const g = [...document.querySelectorAll("#grid input")].map(i => i.value.trim());
+  const n = dim($("n")), m = dim($("m")), out = {c:[], A:[], b:[],
+    rel:[...document.querySelectorAll("#grid select.rel")].map(e => e.value),
+    sign:[...document.querySelectorAll("#grid select.sign")].map(e => e.value)};
+  let k = 0;
+  for (let j = 0; j < n; j++) out.c.push(g[k++]);
+  for (let i = 0; i < m; i++){ out.A.push(g.slice(k, k + n)); k += n; out.b.push(g[k + 0]); k++; }
+  return out;
+}
+function render(){
+  const n = dim($("n")), m = dim($("m"));
+  const cell = (v, label) => `<td><input value="${v ?? "0"}" aria-label="${label}" inputmode="decimal"></td>`;
+  let h = "<tr><th></th>" + [...Array(n)].map((_, j) => `<th>${sub(j)}</th>`).join("") + "<th></th><th>b</th></tr>";
+  const opts = (list, cur) => list.map(([v, t]) => `<option value="${v}"${v === cur ? " selected" : ""}>${t}</option>`).join("");
+  const SIGNS = [[">=", "≥ 0"], ["<=", "≤ 0"], ["free", "free"]], RELS = [["<=", "≤"], [">=", "≥"], ["=", "="]];
+  h += `<tr><td class="row-label">variable sign</td>` + [...Array(n)].map((_, j) =>
+    `<td><select class="sign" aria-label="sign of ${sub(j)}">${opts(SIGNS, data.sign?.[j] ?? ">=")}</select></td>`).join("") + "<td></td><td></td></tr>";
+  h += `<tr><td class="row-label">maximize</td>` + [...Array(n)].map((_, j) => cell(data.c[j], "c " + (j+1))).join("") + "<td></td><td></td></tr>";
+  for (let i = 0; i < m; i++){
+    h += `<tr><td class="row-label">constraint ${i+1}</td>` +
+      [...Array(n)].map((_, j) => cell(data.A[i]?.[j], `A ${i+1},${j+1}`)).join("") +
+      `<td><select class="rel" aria-label="relation ${i+1}">${opts(RELS, data.rel?.[i] ?? "<=")}</select></td>` + cell(data.b[i], "b " + (i+1)) + "</tr>";
+  }
+  $("grid").innerHTML = h;
+  renderTex();
+}
+function parts(s){
+  s = (s || "0").trim(); let neg = false;
+  if (s[0] === "-"){ neg = true; s = s.slice(1); } else if (s[0] === "+") s = s.slice(1);
+  const f = /^(\d+)\/(\d+)$/.exec(s);
+  if (f){ const a = +f[1], b = +f[2]; return {neg, mag:`\\frac{${a}}{${b}}`, zero:a === 0, one:a === b && a !== 0}; }
+  if (s !== "" && !isNaN(s)) return {neg, mag:s, zero:+s === 0, one:+s === 1};
+  return {neg, mag:"\\text{?}", zero:false, one:false};
+}
+const num = s => { const p = parts(s); return p.zero ? "0" : (p.neg ? "-" : "") + p.mag; };
+function lin(coefs, sym){
+  let out = "";
+  coefs.forEach((s, j) => {
+    const p = parts(s); if (p.zero) return;
+    const body = (p.one ? "" : p.mag) + `${sym}_{${j + 1}}`;
+    out += out ? (p.neg ? " - " : " + ") + body : (p.neg ? "-" : "") + body;
+  });
+  return out || "0";
+}
+function renderTex(){
+  if (!window.katex) return;
+  const {c, A, b, rel, sign} = readGrid();
+  const col = j => A.map(r => r[j]);
+  const R = {"<=":"\\le", ">=":"\\ge", "=":"="};
+  const flip = {"<=":">=", ">=":"<=", "free":"="};          // variable sign -> dual relation
+  const yRel = {"<=":">=", ">=":"<=", "=":"free"};            // primal relation -> dual variable sign
+  const signs = (list, sym) => list.map((g, k) => g === "free" ? `${sym}_{${k+1}} \\in \\mathbb{R}` : `${sym}_{${k+1}} ${R[g]} 0`).join(",\\ ");
+  const primal = `\\begin{aligned}\\max\\;&${lin(c, "x")}\\\\ \\text{s.t.}\\;&${A.map((r, i) => `${lin(r, "x")} ${R[rel[i]]} ${num(b[i])}`).join("\\\\ &")}\\\\ &${signs(sign, "x")}\\end{aligned}`;
+  const dual = `\\begin{aligned}\\min\\;&${lin(b, "y")}\\\\ \\text{s.t.}\\;&${c.map((cj, j) => `${lin(col(j), "y")} ${R[flip[sign[j]]]} ${num(cj)}`).join("\\\\ &")}\\\\ &${signs(rel.map(g => yRel[g]), "y")}\\end{aligned}`;
+  const opt = {displayMode:true, throwOnError:false};
+  katex.render(primal, $("texP"), opt); katex.render(dual, $("texD"), opt);
+}
+$("grid").addEventListener("input", renderTex);
+$("grid").addEventListener("change", renderTex);
+
+function csHtml(r){
+  const n = r.x.length, m = r.y.length, z = v => v === "0";
+  const pill = (txt, cls) => `<span class="pill ${cls}">${txt}</span>`;
+  const rowsC = r.y.map((y, i) => {
+    const s = r.slack[i], tight = z(s);
+    return `<tr><th>constraint ${i + 1}</th><td>${s}</td><td>${y}</td><td>${z(s) || z(y) ? "0" : "≠ 0"}</td>
+      <td>${tight ? pill("tight: sᵢ = 0", "tight") : pill("loose", "")} ${z(y) ? pill("yᵢ = 0", "zero") : ""}</td></tr>`;
+  }).join("");
+  const rowsV = r.x.map((x, j) => {
+    const w = r.w[j];
+    return `<tr><th>${sub(j)}</th><td>${x}</td><td>${w}</td><td>${z(x) || z(w) ? "0" : "≠ 0"}</td>
+      <td>${z(w) ? pill("dual constraint tight", "tight") : pill("dual constraint loose", "")} ${z(x) ? pill("xⱼ = 0", "zero") : ""}</td></tr>`;
+  }).join("");
+  const ys = r.y.map((v, i) => `y${subs(i + 1)} = ${v}`).join(",  ");
+  return `<h3>Dual solution</h3>
+    <div class="big">${ys}<br>bᵀy = ${r.dual_obj} &nbsp;=&nbsp; cᵀx = ${r.obj}</div>
+    <p class="note">Equal objectives confirm strong duality: both solutions are optimal.</p>
+    <h3>Complementary slackness</h3>
+    <p class="note">At an optimum, in every pair below at least one side is zero. A constraint with slack has dual price 0, and a variable above 0 makes its dual constraint tight.</p>
+    <div class="scroll"><table class="cs"><tr><th>primal constraint</th><th>slack sᵢ = bᵢ − Aᵢx</th><th>dual yᵢ</th><th>sᵢ · yᵢ</th><th>reading</th></tr>${rowsC}</table></div>
+    <div class="scroll"><table class="cs"><tr><th>primal variable</th><th>xⱼ</th><th>dual surplus wⱼ = (Aᵀy)ⱼ − cⱼ</th><th>xⱼ · wⱼ</th><th>reading</th></tr>${rowsV}</table></div>`;
+}
+function resize(){ data = readGrid(); render(); }
+$("n").onchange = $("m").onchange = resize;
+function loadExample(key){
+  data = structuredClone(EXAMPLES[key]);
+  $("n").value = data.c.length; $("m").value = data.b.length; render(); $("result").hidden = true;
+}
+$("example").onclick = () => loadExample("basic");
+$("exFar").onclick = () => loadExample("far");
+$("exBad").onclick = () => loadExample("bad");
+
+function tableau(s){
+  const hdr = "<tr><th>basis</th>" + s.cols.map(c => `<th>${c}</th>`).join("") + "<th>rhs</th></tr>";
+  const body = s.rows.map((r, i) => `<tr><th>${s.basis[i]}</th>` + r.map((v, j) =>
+    `<td class="${s.pivot && s.pivot[0] === i && s.pivot[1] === j ? "pv" : ""}">${v}</td>`).join("") + "</tr>").join("");
+  const z = `<tr class="z"><th>reduced cost</th>${s.reduced.map(v => `<td>${v}</td>`).join("")}<td>${s.obj}</td></tr>`;
+  return `<div class="scroll"><table class="tab">${hdr}${body}${z}</table></div>`;
+}
+function show(r){
+  const box = $("result"); box.hidden = false;
+  if (r.status === "error"){
+    box.innerHTML = `<h2 class="err">Check your input</h2><p>${r.message}. Use numbers or fractions such as 2.5 or 1/3.</p>`; return;
+  }
+  let h = "";
+  if (r.status === "optimal"){
+    h += `<h2><span class="badge ok">Optimal</span></h2>
+      <div class="big">objective = ${r.obj}${r.obj.includes("/") ? ` ≈ ${+r.obj_float.toFixed(6)}` : ""}</div>
+      <div class="big">${r.x.map((v, i) => `${sub(i)} = ${v}${v.includes("/") ? ` (≈ ${+r.x_float[i].toFixed(6)})` : ""}`).join("<br>")}</div>`;
+  } else if (r.status === "unbounded"){
+    h += `<h2><span class="badge err">Unbounded</span></h2><p>The objective can grow without limit while staying feasible.</p>`;
+  } else {
+    h += `<h2><span class="badge err">Infeasible</span></h2><p>No x ≥ 0 satisfies all constraints.</p>`;
+  }
+  if (r.status === "optimal") h += csHtml(r);
+  h += `<p class="note">Pivot steps (the pivot element is highlighted). Internally, ≥ and = constraints become ≤ rows, and ≤ 0 or free variables are rewritten with nonnegative columns (xⱼ⁺ and xⱼ⁻ are the positive and negative parts, so xⱼ = xⱼ⁺ − xⱼ⁻). Phase I appears when a right-hand side is negative after this conversion.</p>`;
+  h += r.steps.map(s => `<details><summary>${s.label}</summary>${tableau(s)}</details>`).join("");
+  box.innerHTML = h;
+}
+
+function payload(){
+  const d = readGrid(); data = d;
+  const z = v => v === "" ? "0" : v;
+  return {c:d.c.map(z), A:d.A.map(r => r.map(z)), b:d.b.map(z), rel:d.rel, sign:d.sign};
+}
+$("solve").onclick = () => show(JSON.parse(solveJson(JSON.stringify(payload()))));
+
+// ---- Ellipsoid method ---------------------------------------------------------------------
+const fmt = (v, p = 6) => {
+  if (!isFinite(v)) return String(v);
+  const a = Math.abs(v);
+  if (a === 0 || (a >= 1e-4 && a < 1e7)) return String(+v.toFixed(p));
+  const [mant, ex] = v.toExponential(3).split("e");
+  return `${+mant}·10${sup(+ex)}`;
+};
+const sup = k => String(k).replace(/[-\d]/g, d => d === "-" ? "⁻" : "⁰¹²³⁴⁵⁶⁷⁸⁹"[d]);
+const pow10 = l => l < 6 ? fmt(Math.pow(10, l), 4) : `10${sup(Math.round(l))}`;
+
+$("ellipsoid").onclick = () => {
+  const p = payload(), box = $("result"); box.hidden = false;
+  const eps = $("eps").value.trim() || "1e-6", rad = $("radius").value.trim();
+  if (!(+eps > 0)){ box.innerHTML = `<h2 class="err">Check the tolerance</h2><p>ε must be a positive number such as 1e-6.</p>`; return; }
+  if (rad && !(+rad > 0)){ box.innerHTML = `<h2 class="err">Check the search radius</h2><p>R must be a positive number, or blank for the automatic bound.</p>`; return; }
+  const deep = document.querySelector("input[name=cut]:checked").value === "deep";
+  $("status").textContent = "Running the ellipsoid method…";
+  setTimeout(() => {          // let the status line paint before the (possibly long) run
+    const r = JSON.parse(ellJson(JSON.stringify({...p, eps: +eps, radius: rad || null, deep})));
+    const s = JSON.parse(solveJson(JSON.stringify({...p, c: p.c.map(() => "0")})));
+    showEllipsoid(r, s);
+    $("status").textContent = "Ready.";
+  }, 20);
+};
+
+function showEllipsoid(r, sx){
+  const box = $("result");
+  if (r.status === "error"){
+    box.innerHTML = `<h2 class="err">Check your input</h2><p>${r.message}. Use numbers or fractions such as 2.5 or 1/3.</p>`; return;
+  }
+  const it = r.iterations, its = `${it} iteration${it === 1 ? "" : "s"}`;
+  const where = r.n_eq ? " in the coordinates left after the equalities are removed" : "";
+  const certain = r.R_auto && !r.capped;
+  const BADGE = {feasible:["ok","Feasible"], infeasible:["err","Infeasible"], numerical:["err","No verdict: numerical breakdown"], iteration_limit:["err","No verdict: iteration limit"]};
+  const [cls, label] = BADGE[r.status];
+  let h = `<h2><span class="badge ${cls}">${label}</span> <span class="note">ellipsoid method, ${r.deep ? "deep" : "central"} cuts</span></h2>`;
+
+  if (r.status === "feasible"){
+    h += `<p>${r.reason === "direct"
+        ? "The equality constraints fix every free direction, so the point was checked directly without any ellipsoid steps."
+        : it === 0 ? "The first centre (the origin) already satisfies every constraint." : `The centre of the ellipsoid satisfied every constraint after ${its}.`}</p>
+      <div class="big">${r.x.map((v, i) => `${sub(i)} = ${fmt(v)}`).join("<br>")}</div>
+      <p class="note">Largest constraint violation at this point: ${r.max_violation === 0 ? "0 (all constraints hold exactly)" : fmt(r.max_violation, 12)}, within the tolerance ε = ${fmt(r.eps)}. The method only promises a point within ε of feasible, which is all that floating-point arithmetic can promise.</p>`;
+  } else if (r.status === "infeasible"){
+    const msg = {
+      equalities: `The equality constraints contradict each other. Exact Gaussian elimination, done before the ellipsoid method starts, shows this, so no ellipsoid steps were needed.`,
+      trivial: `After the equalities are substituted, the constraint “${r.trivial}” reads 0 ≤ (a negative number), which nothing can satisfy.`,
+      volume: `After ${its} the ellipsoid's volume fell below that of a ball of radius ρ = ${fmt(r.rho)}. If any point within distance R = ${pow10(r.log10_R)} of the origin${where} were feasible, such a ball around it would fit inside every ellipsoid, because no constraint is violated by more than ε anywhere in that ball. So no such point exists.`,
+      outside: `At iteration ${it} the whole ellipsoid lay on the wrong side of “${r.cut}”, even with the ε allowance. Every ellipsoid still contains every feasible point within distance R = ${pow10(r.log10_R)}${where}, so there is none.`,
+    }[r.reason];
+    h += `<p>${msg}</p>`;
+    if (["volume", "outside"].includes(r.reason))
+      h += `<p class="note">${certain
+        ? "R is the automatic bound: a feasible program always has a solution within distance R (by Cramer's rule and Hadamard's inequality), so the program is infeasible."
+        : r.capped ? "The automatic bound was larger than 10¹⁰⁰ and was capped there to stay within floating-point range, so strictly this rules out solutions within that radius only."
+        : "R was set by hand, so this rules out solutions within distance R only. Leave R blank to use the automatic bound, which settles feasibility completely."}</p>`;
+  } else if (r.status === "numerical"){
+    h += `<p>After ${its} the ellipsoid became too thin for double-precision arithmetic: the volume computed from its matrix no longer matched the exactly tracked volume. Rather than risk a wrong answer, the method stopped without a verdict. ${r.deep ? "Try a larger ε or a smaller R." : "Try deep cuts, which usually need far fewer steps, or a larger ε."}</p>`;
+  } else {
+    h += `<p>Stopped after ${its} without a verdict.</p>`;
+  }
+
+  const simplexFeasible = sx.status === "optimal" || sx.status === "unbounded";
+  if (sx.status !== "error"){
+    const agrees = r.status === "feasible" ? simplexFeasible : r.status === "infeasible" ? !simplexFeasible : null;
+    h += `<p class="note">Cross-check: Phase I of the exact simplex method finds the program <b>${simplexFeasible ? "feasible" : "infeasible"}</b>${agrees === null ? "" : agrees ? ", which agrees." : ". The two methods disagree; this can happen when ε is large enough to admit a point that is not exactly feasible, or when R was set by hand."}</p>`;
+  }
+
+  if (r.iteration_bound !== undefined){
+    h += `<dl class="meter">
+      <dt>dimension searched</dt><dd>${r.d}${r.n_eq ? ` (${r.n} variables − ${r.n - r.d} fixed by ${r.n_eq} equalit${r.n_eq === 1 ? "y" : "ies"})` : ""}</dd>
+      <dt>search radius R</dt><dd>${pow10(r.log10_R)} ${r.R_auto ? "(automatic bound)" : `(set by hand; automatic bound ${pow10(r.log10_R_auto)})`}</dd>
+      <dt>tolerance ε, ρ</dt><dd>ε = ${fmt(r.eps)}, ρ = ε / max‖row‖ = ${fmt(r.rho)}</dd>
+      <dt>iterations</dt><dd>${it} used, worst case ${r.iteration_bound.toLocaleString()} for central cuts</dd>
+    </dl>`;
+  }
+  if (r.history.length) h += `<h3>Ellipsoids in the plane</h3><div id="eviz"></div>`;
+  if (r.steps.length){
+    const rows = r.steps.map(s => s.gap
+      ? `<tr><td colspan="5" style="text-align:center">… ${s.gap} iterations not shown …</td></tr>`
+      : `<tr><td>${s.k}</td><td>(${s.c.map(v => fmt(v, 4)).join(", ")})</td><td style="text-align:left">${s.cut ?? "none: centre accepted"}</td><td>${s.cut ? fmt(s.viol, 4) : "—"}</td><td>${s.log10_vol.toFixed(2)}</td></tr>`).join("");
+    h += `<details${r.history.length ? "" : " open"}><summary>Iteration log</summary>
+      <p class="note">At each step the centre is tested against every constraint. The most violated one (by distance) gives the cut, and the next ellipsoid is the smallest one containing the half that remains. Volume is shown as log₁₀ of the ellipsoid's volume relative to a unit ball. The stopping threshold is ${(r.d * Math.log10(r.rho)).toFixed(2)}.</p>
+      <div class="scroll"><table class="cs"><tr><th>k</th><th>centre</th><th>most violated constraint</th><th>violation</th><th>log₁₀ vol</th></tr>${rows}</table></div></details>`;
+  }
+  box.innerHTML = h;
+  if (r.history.length) mountPlot(r);
+}
+
+// 2-D picture: the feasible region, the constraint lines and ellipsoid k with its cut.
+function mountPlot(r){
+  const H = r.history, last = H.length - 1, W = 560, Ht = 400;
+  $("eviz").innerHTML = `
+    <div class="stepper">
+      <button id="ePrev" aria-label="previous iteration">◀</button>
+      <input type="range" id="eK" min="0" max="${last}" value="0" aria-label="iteration">
+      <button id="eNext" aria-label="next iteration">▶</button>
+      <button id="ePlay">Play</button>
+      <span id="eLab" aria-live="polite"></span>
+    </div>
+    <svg class="eplot" id="ePlot" viewBox="0 0 ${W} ${Ht}" role="img" aria-label="ellipsoid iterations in the x1-x2 plane"></svg>
+    <div class="legend"><span><i style="border-color:var(--ink)"></i>ellipsoid k</span><span><i style="border-color:var(--accent);border-top-style:dashed"></i>ellipsoid k+1</span><span><i style="border-color:var(--bad);border-top-style:dashed"></i>cut</span><span><i style="border-color:var(--bad)"></i>violated constraint</span><span><i style="border-color:var(--region);border-top-width:8px"></i>feasible region</span></div>
+    <p class="note">The view zooms to follow the ellipsoid, because each one is smaller than the last. ${H.length < r.iterations + 1 ? `Only the first ${H.length} iterations are drawn.` : ""}</p>`;
+  const rows = r.rows, k = $("eK");
+  const draw = () => {
+    const i = +k.value, [cx, cy, a, b, c, cut] = H[i];
+    // view: square units, fitted around ellipse i
+    const hx = Math.sqrt(a), hy = Math.sqrt(c), span = Math.max(hx * 2, hy * 2 * W / Ht, 1e-12) * 1.25;
+    const x0 = cx - span / 2, x1 = cx + span / 2, yspan = span * Ht / W, y0 = cy - yspan / 2, y1 = cy + yspan / 2;
+    const X = x => (x - x0) / (x1 - x0) * W, Y = y => Ht - (y - y0) / (y1 - y0) * Ht;
+    // feasible region: clip the view rectangle by every row g.x <= h (Sutherland–Hodgman)
+    let poly = [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
+    for (const {g, h} of rows){
+      const f = p => g[0] * p[0] + g[1] * p[1] - h, outp = [];
+      poly.forEach((p, j) => {
+        const q = poly[(j + 1) % poly.length], fp = f(p), fq = f(q);
+        if (fp <= 0) outp.push(p);
+        if ((fp < 0 && fq > 0) || (fp > 0 && fq < 0)){ const t = fp / (fp - fq); outp.push([p[0] + t * (q[0] - p[0]), p[1] + t * (q[1] - p[1])]); }
+      });
+      poly = outp; if (!poly.length) break;
+    }
+    const lineSeg = (g, h) => {          // the line g.x = h inside the view
+      const pts = [];
+      if (Math.abs(g[1]) > 1e-300) for (const x of [x0, x1]){ const y = (h - g[0] * x) / g[1]; if (y >= y0 && y <= y1) pts.push([x, y]); }
+      if (Math.abs(g[0]) > 1e-300) for (const y of [y0, y1]){ const x = (h - g[1] * y) / g[0]; if (x >= x0 && x <= x1) pts.push([x, y]); }
+      return pts.length >= 2 ? `x1="${X(pts[0][0])}" y1="${Y(pts[0][1])}" x2="${X(pts[1][0])}" y2="${Y(pts[1][1])}"` : null;
+    };
+    const ell = ([ex, ey, pa, pb, pc], cls) => {      // c + L(cos t, sin t), with P = L Lᵀ
+      const l11 = Math.sqrt(pa), l21 = pb / l11, l22 = Math.sqrt(Math.max(pc - l21 * l21, 0));
+      const pts = [...Array(97)].map((_, j) => { const t = j / 96 * 2 * Math.PI, u = Math.cos(t), v = Math.sin(t);
+        return `${X(ex + l11 * u).toFixed(2)},${Y(ey + l21 * u + l22 * v).toFixed(2)}`; });
+      return `<polyline class="ell ${cls}" points="${pts.join(" ")}"/>`;
+    };
+    let s = poly.length ? `<polygon class="region" points="${poly.map(p => `${X(p[0])},${Y(p[1])}`).join(" ")}"/>` : "";
+    if (x0 < 0 && x1 > 0) s += `<line class="axis" x1="${X(0)}" y1="0" x2="${X(0)}" y2="${Ht}"/>`;
+    if (y0 < 0 && y1 > 0) s += `<line class="axis" x1="0" y1="${Y(0)}" x2="${W}" y2="${Y(0)}"/>`;
+    rows.forEach(({g, h}, j) => { const L = lineSeg(g, h); if (L) s += `<line class="cline${j === cut ? " hot" : ""}" ${L}/>`; });
+    if (i > 0) s += ell(H[i - 1], "prev");
+    s += ell(H[i], "");
+    if (cut !== null && i < last) s += ell(H[i + 1], "next");
+    if (cut !== null){
+      const g = rows[cut].g, L = lineSeg(g, r.deep ? rows[cut].h + r.eps : g[0] * cx + g[1] * cy);
+      if (L) s += `<line class="cut" ${L}/>`;
+    }
+    s += `<circle class="ctr${cut === null ? " ok" : ""}" cx="${X(cx)}" cy="${Y(cy)}" r="4"/>`;
+    s += `<text x="6" y="${Ht - 6}">x₁ ∈ [${fmt(x0, 3)}, ${fmt(x1, 3)}]</text><text x="6" y="14">x₂ ∈ [${fmt(y0, 3)}, ${fmt(y1, 3)}]</text>`;
+    $("ePlot").innerHTML = s;
+    $("eLab").textContent = `k = ${i}: ` + (cut === null ? "centre is feasible" : `cut on ${rows[cut].label}`);
+  };
+  let timer = null;
+  const stop = () => { clearInterval(timer); timer = null; $("ePlay").textContent = "Play"; };
+  k.oninput = () => { stop(); draw(); };
+  $("ePrev").onclick = () => { stop(); k.value = Math.max(0, +k.value - 1); draw(); };
+  $("eNext").onclick = () => { stop(); k.value = Math.min(last, +k.value + 1); draw(); };
+  $("ePlay").onclick = () => {
+    if (timer) return stop();
+    if (+k.value >= last) k.value = 0;
+    $("ePlay").textContent = "Pause";
+    timer = setInterval(() => { if (+k.value >= last) return stop(); k.value = +k.value + 1; draw(); }, Math.max(60, Math.min(500, 6000 / H.length)));
+  };
+  draw();
+}
+
+render();
+window.addEventListener("load", renderTex);
+(async () => {
+  try {
+    py = await loadPyodide();
+    for (const f of ["simplex.py", "ellipsoid.py"]) py.runPython(await (await fetch(f)).text());
+    solveJson = py.globals.get("solve_json");
+    ellJson = py.globals.get("ellipsoid_json");
+    $("solve").disabled = $("ellipsoid").disabled = false;
+    $("status").textContent = "Ready.";
+  } catch (e) {
+    $("status").textContent = "Could not load Python: " + e.message;
+  }
+})();
+</script>
+</body>
+</html>

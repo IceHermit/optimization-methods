@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Linear classifier (LP)</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Libre+Franklin:wght@400;600;800&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+<script src="https://cdn.jsdelivr.net/pyodide/v0.26.4/full/pyodide.js"></script>
+<script src="common.js"></script>
+</head>
+<body>
+<main>
+  <nav class="tools" id="tools" aria-label="Solvers"></nav>
+  <h1>Linear classifier</h1>
+  <p class="lede">Find the hyperplane that separates two classes with the widest margin, using a linear program. Enter one point per line as coordinates followed by a label (+1 or −1), or click the plot to add points. Any number of dimensions works, but the plot only shows two.</p>
+  <div class="formula">max t &nbsp; s.t. &nbsp; yₖ(w·xₖ + b) ≥ t, &nbsp; −1 ≤ wⱼ ≤ 1, &nbsp; w, b, t free</div>
+
+  <div class="layout"><div class="left">
+    <section class="panel">
+      <label for="pts">Points: x₁ x₂ … label</label>
+      <textarea id="pts" spellcheck="false"></textarea>
+      <div class="actions">
+        <button class="primary" id="solve" disabled>Find separator</button>
+        <button id="clear">Clear</button>
+        <button id="example">Reset example</button>
+        <span class="seg" role="radiogroup" aria-label="class added by clicking the plot">
+          <label><input type="radio" name="cls" value="1" checked><span>click adds +1</span></label>
+          <label><input type="radio" name="cls" value="-1"><span>click adds −1</span></label>
+        </span>
+      </div>
+      <div id="status">Loading Python…</div>
+    </section>
+    <section class="panel" id="result" hidden></section>
+  </div>
+  <aside><div class="panel"><div class="tex-h">Plot</div>
+    <svg class="plot" id="plot" viewBox="0 0 400 320" role="img" aria-label="scatter plot of the points and the separating line"></svg>
+    <p class="note">Circles are class +1, squares are class −1. Solid line: decision boundary. Dashed lines: margin. Ringed points are support vectors (positive dual value).</p>
+  </div></aside></div>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+const EXAMPLE = "1 1 1\n2 3 1\n1.5 2.5 1\n3 3.5 1\n4 1 -1\n5 2 -1\n4.5 0.5 -1\n6 1.5 -1";
+let solver, last = null;
+
+function parse(){
+  const rows = $("pts").value.split("\n").map(l => l.trim()).filter(Boolean).map(l => l.split(/[\s,;]+/));
+  if (!rows.length) throw new Error("Add some points");
+  const d = rows[0].length - 1;
+  if (d < 1) throw new Error("Each line needs coordinates and a label");
+  return rows.map((r, k) => {
+    if (r.length !== d + 1) throw new Error(`Line ${k + 1} has a different number of values`);
+    const xs = r.slice(0, d); if (xs.some(v => isNaN(pf(v)))) throw new Error(`Line ${k + 1} has a non-numeric coordinate`);
+    const lab = r[d]; if (isNaN(parseFloat(lab))) throw new Error(`Line ${k + 1} needs a numeric label`);
+    return {xs, y: parseFloat(lab) > 0 ? 1 : -1};
+  });
+}
+
+// Colours come from the theme variables in style.css, so the plot follows light/dark mode.
+function draw(P, sol){
+  const svg = $("plot"), W = 400, H = 320, pad = 28;
+  if (!P.length || P[0].xs.length !== 2){ svg.innerHTML = `<text x="200" y="160" text-anchor="middle" style="fill:var(--muted)" font-size="13">The plot needs 2-D points</text>`; return; }
+  const X = P.map(p => pf(p.xs[0])), Y = P.map(p => pf(p.xs[1]));
+  const sp = (a, b) => (b - a) || 1;
+  const x0 = Math.min(...X) - sp(Math.min(...X), Math.max(...X)) * .2, x1 = Math.max(...X) + sp(Math.min(...X), Math.max(...X)) * .2;
+  const y0 = Math.min(...Y) - sp(Math.min(...Y), Math.max(...Y)) * .2, y1 = Math.max(...Y) + sp(Math.min(...Y), Math.max(...Y)) * .2;
+  const sx = v => pad + (v - x0) / (x1 - x0) * (W - 2 * pad), sy = v => H - pad - (v - y0) / (y1 - y0) * (H - 2 * pad);
+  svg._inv = (px, py) => [x0 + (px - pad) / (W - 2 * pad) * (x1 - x0), y0 + (H - pad - py) / (H - 2 * pad) * (y1 - y0)];
+  let s = `<defs><clipPath id="cp"><rect x="${pad - 6}" y="${pad - 6}" width="${W - 2 * pad + 12}" height="${H - 2 * pad + 12}"/></clipPath></defs>
+    <rect x="${pad - 6}" y="${pad - 6}" width="${W - 2 * pad + 12}" height="${H - 2 * pad + 12}" fill="none" style="stroke:var(--rule)"/>`;
+  if (sol){
+    const [w1, w2, b, t] = sol, line = (c, dash) => {
+      let pts;
+      if (Math.abs(w2) > 1e-12) pts = [x0, x1].map(x => [x, (c - b - w1 * x) / w2]);
+      else pts = [y0, y1].map(y => [(c - b) / w1, y]);
+      return `<line x1="${sx(pts[0][0])}" y1="${sy(pts[0][1])}" x2="${sx(pts[1][0])}" y2="${sy(pts[1][1])}" style="stroke:var(--ink)" stroke-width="${dash ? 1 : 2}" ${dash ? 'stroke-dasharray="5 4"' : ""} clip-path="url(#cp)"/>`;
+    };
+    s += line(t, true) + line(-t, true) + line(0, false);
+  }
+  P.forEach((p, k) => {
+    const cx = sx(X[k]), cy = sy(Y[k]), col = p.y > 0 ? "var(--accent)" : "var(--class2)", sv = sol && sol.sv[k];
+    s += (p.y > 0 ? `<circle cx="${cx}" cy="${cy}" r="5" style="fill:${col}"/>` : `<rect x="${cx - 5}" y="${cy - 5}" width="10" height="10" style="fill:${col}"/>`);
+    if (sv) s += `<circle cx="${cx}" cy="${cy}" r="10" fill="none" style="stroke:var(--ink)" stroke-width="1.5"/>`;
+  });
+  svg.innerHTML = s;
+}
+
+$("plot").addEventListener("click", e => {
+  const svg = $("plot"); if (!svg._inv) return;
+  const r = svg.getBoundingClientRect(), [x, y] = svg._inv((e.clientX - r.left) / r.width * 400, (e.clientY - r.top) / r.height * 320);
+  const cls = document.querySelector("input[name=cls]:checked").value;
+  const t = $("pts"); t.value = (t.value.trim() ? t.value.trim() + "\n" : "") + `${x.toFixed(2)} ${y.toFixed(2)} ${cls}`;
+  draw(parse(), null); $("result").hidden = true;
+});
+$("pts").addEventListener("input", () => { try { draw(parse(), null); } catch { $("plot").innerHTML = ""; } });
+$("clear").onclick = () => { $("pts").value = ""; $("plot").innerHTML = ""; $("result").hidden = true; };
+$("example").onclick = () => { $("pts").value = EXAMPLE; draw(parse(), null); $("result").hidden = true; };
+
+$("solve").onclick = () => {
+  const box = $("result"); box.hidden = false;
+  let P; try { P = parse(); } catch (e){ box.innerHTML = `<h2 class="err">Check your input</h2><p>${e.message}.</p>`; return; }
+  const d = P[0].xs.length, K = P.length;
+  if (!P.some(p => p.y > 0) || !P.some(p => p.y < 0)){ box.innerHTML = `<h2 class="err">Need both classes</h2><p>Add at least one point labelled +1 and one labelled −1.</p>`; return; }
+  // variables: w1..wd, b, t (all free). Margin rows (≥), then |wj| ≤ 1 rows (≤).
+  const A = P.map(p => [...p.xs.map(v => p.y > 0 ? v : negs(v)), String(p.y), "-1"]);
+  const b = Array(K).fill("0"), rel = Array(K).fill(">=");
+  for (let j = 0; j < d; j++) for (const sg of ["1", "-1"]){ A.push(Array.from({length: d + 2}, (_, k) => k === j ? sg : "0")); b.push("1"); rel.push("<="); }
+  const r = solver({c: [...Array(d + 1).fill("0"), "1"], A, b, rel, sign: Array(d + 2).fill("free")});
+  if (r.status !== "optimal"){ box.innerHTML = `<h2 class="err">${r.status}</h2><p>${r.message || "The solver did not return an optimum."}</p>`; return; }
+  const xf = r.x_float, t = xf[d + 1], sep = t > 1e-9;
+  const sv = P.map((_, k) => sep && Math.abs(r.y_float[k]) > 1e-9);
+  const eq = `${xf.slice(0, d).map((w, j) => `${+w.toFixed(4)}·x${j + 1}`).join(" + ")} + ${+xf[d].toFixed(4)} = 0`;
+  box.innerHTML = sep
+    ? `<h2><span class="badge ok">Linearly separable</span></h2>
+       <div class="big">margin t = ${shown(r.x[d + 1], t)}</div>
+       <div class="big">${eq}</div>
+       <p class="note">Class +1 satisfies w·x + b ≥ t and class −1 satisfies w·x + b ≤ −t. The largest margin is measured with w scaled so that every |wⱼ| ≤ 1. Support vectors (${sv.filter(Boolean).length}) are the points whose margin constraint has a nonzero dual value.</p>`
+    : `<h2><span class="badge err">Not strictly separable</span></h2><p>The best achievable margin is 0, so no hyperplane puts every point on its correct side with room to spare. Try removing overlapping points.</p>`;
+  draw(P, sep ? Object.assign([xf[0], xf[1], xf[d], t], {sv}) : null);
+};
+
+$("pts").value = EXAMPLE; draw(parse(), null);
+(async () => {
+  try { solver = await loadSolver(); $("solve").disabled = false; $("status").textContent = "Ready."; }
+  catch (e) { $("status").textContent = "Could not load Python: " + e.message; }
+})();
+</script>
+</body>
+</html>
